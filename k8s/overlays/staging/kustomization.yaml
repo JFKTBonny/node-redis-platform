@@ -1,0 +1,48 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+bases:
+  - ../../base
+
+namespace: staging
+
+images:
+  - name: myorg/frontend
+    newTag: latest
+
+patches:
+  # Single replica in staging to save cost
+  - patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 1
+    target:
+      kind: Deployment
+      name: frontend
+
+  # Lower resource limits
+  - patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/limits/cpu
+        value: "200m"
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/limits/memory
+        value: "128Mi"
+    target:
+      kind: Deployment
+      name: frontend
+
+  - patch: |-
+      - op: replace
+        path: /spec/rules/0/host
+        value: staging.example.com
+    target:
+      kind: Ingress
+      name: frontend-ingress
+
+secretGenerator:
+  - name: redis-secret
+    envs:
+      - secrets.env
+    options:
+      disableNameSuffixHash: true

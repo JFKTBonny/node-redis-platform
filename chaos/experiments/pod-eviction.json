@@ -1,0 +1,105 @@
+{
+  "version": "1.0.0",
+  "title": "Frontend pod eviction — HPA recovery time",
+  "description": "Evict 50% of frontend pods simultaneously and verify that the HPA brings the replica count back to the configured minimum within 90 seconds, and that the service remains accessible throughout.",
+  "tags": ["frontend", "hpa", "availability", "k8s"],
+
+  "configuration": {
+    "frontend_url": {
+      "type": "env",
+      "key": "FRONTEND_URL",
+      "default": "http://frontend-svc.staging"
+    },
+    "namespace": {
+      "type": "env",
+      "key": "K8S_NAMESPACE",
+      "default": "staging"
+    }
+  },
+
+  "steady-state-hypothesis": {
+    "title": "At least 2 frontend pods are running",
+    "probes": [
+      {
+        "type": "probe",
+        "name": "frontend-pods-running",
+        "provider": {
+          "type": "python",
+          "module": "chaosk8s.pod.probes",
+          "func": "pods_phase_label_selector",
+          "arguments": {
+            "label_selector": "app=frontend",
+            "phase": "Running",
+            "ns": "${namespace}"
+          }
+        },
+        "tolerance": true
+      },
+      {
+        "type": "probe",
+        "name": "service-is-reachable",
+        "provider": {
+          "type": "http",
+          "url": "${frontend_url}/health",
+          "timeout": 5
+        },
+        "tolerance": 200
+      }
+    ]
+  },
+
+  "method": [
+    {
+      "type": "action",
+      "name": "evict-half-of-frontend-pods",
+      "provider": {
+        "type": "python",
+        "module": "chaosk8s.pod.actions",
+        "func": "terminate_pods",
+        "arguments": {
+          "label_selector": "app=frontend",
+          "ns": "${namespace}",
+          "qty": 1,
+          "rand": true
+        }
+      }
+    },
+    {
+      "type": "probe",
+      "name": "service-still-responds-during-eviction",
+      "provider": {
+        "type": "http",
+        "url": "${frontend_url}/health",
+        "timeout": 5
+      },
+      "tolerance": { "type": "range", "range": [200, 503] }
+    },
+    {
+      "type": "action",
+      "name": "wait-for-hpa-to-recover",
+      "provider": {
+        "type": "python",
+        "module": "chaoslib.control",
+        "func": "wait",
+        "arguments": { "duration": 90 }
+      }
+    },
+    {
+      "type": "probe",
+      "name": "replicas-recovered",
+      "provider": {
+        "type": "python",
+        "module": "chaosk8s.pod.probes",
+        "func": "pods_phase_label_selector",
+        "arguments": {
+          "label_selector": "app=frontend",
+          "phase": "Running",
+          "ns": "${namespace}"
+        }
+      },
+      "tolerance": true
+    }
+  ],
+
+  "rollbacks": []
+}

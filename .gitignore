@@ -1,0 +1,47 @@
+# ── Node.js ───────────────────────────────────────────────────────────────────
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.npm
+
+# ── Build output ──────────────────────────────────────────────────────────────
+dist/
+build/
+coverage/
+*.tsbuildinfo
+
+# ── Environment / secrets ─────────────────────────────────────────────────────
+.env
+.env.*
+!.env.example
+**/secrets.env          # Kustomize secret inputs — never commit
+*.pem
+*.key
+*.crt
+
+# ── Chaos engineering artifacts ───────────────────────────────────────────────
+chaos/reports/
+chaos/journal.json
+chaos/*.log
+chaostoolkit.log
+
+# ── Kubernetes generated files ────────────────────────────────────────────────
+kubeconfig
+*.kubeconfig
+/tmp/kubeconfig
+
+# ── IDE & OS ──────────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# ── Docker ────────────────────────────────────────────────────────────────────
+.dockerignore
+
+# ── Logs ──────────────────────────────────────────────────────────────────────
+*.log
+logs/

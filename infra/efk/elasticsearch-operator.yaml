@@ -1,0 +1,93 @@
+# infra/efk/elasticsearch-operator.yaml
+# Elastic Cloud on Kubernetes (ECK) — operator + 3-node cluster
+
+---
+# Install the ECK operator CRDs and operator itself
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: elastic-system
+
+---
+# ECK operator is typically installed via:
+#   kubectl apply -f https://download.elastic.co/downloads/eck/2.12.1/crds.yaml
+#   kubectl apply -f https://download.elastic.co/downloads/eck/2.12.1/operator.yaml
+#
+# The manifest below defines the Elasticsearch cluster resource managed by ECK.
+
+apiVersion: elasticsearch.k8s.elastic.co/v1
+kind: Elasticsearch
+metadata:
+  name: elasticsearch
+  namespace: elastic-system
+spec:
+  version: 8.13.0
+  nodeSets:
+    # Dedicated master nodes
+    - name: masters
+      count: 1
+      config:
+        node.roles: ["master"]
+        xpack.security.enabled: false
+      podTemplate:
+        spec:
+          containers:
+            - name: elasticsearch
+              resources:
+                requests: { cpu: "500m", memory: "1Gi" }
+                limits:   { cpu: "1",    memory: "2Gi" }
+              env:
+                - name: ES_JAVA_OPTS
+                  value: "-Xms512m -Xmx512m"
+      volumeClaimTemplates:
+        - metadata:
+            name: elasticsearch-data
+          spec:
+            accessModes: [ReadWriteOnce]
+            resources:
+              requests:
+                storage: 10Gi
+
+    # Data + ingest nodes
+    - name: data
+      count: 2
+      config:
+        node.roles: ["data", "ingest"]
+        xpack.security.enabled: false
+      podTemplate:
+        spec:
+          containers:
+            - name: elasticsearch
+              resources:
+                requests: { cpu: "500m", memory: "2Gi" }
+                limits:   { cpu: "2",    memory: "4Gi" }
+              env:
+                - name: ES_JAVA_OPTS
+                  value: "-Xms1g -Xmx1g"
+      volumeClaimTemplates:
+        - metadata:
+            name: elasticsearch-data
+          spec:
+            accessModes: [ReadWriteOnce]
+            resources:
+              requests:
+                storage: 50Gi
+
+---
+apiVersion: kibana.k8s.elastic.co/v1
+kind: Kibana
+metadata:
+  name: kibana
+  namespace: elastic-system
+spec:
+  version: 8.13.0
+  count: 1
+  elasticsearchRef:
+    name: elasticsearch
+  podTemplate:
+    spec:
+      containers:
+        - name: kibana
+          resources:
+            requests: { cpu: "200m", memory: "512Mi" }
+            limits:   { cpu: "1",    memory: "1Gi"   }

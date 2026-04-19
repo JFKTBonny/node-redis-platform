@@ -1,0 +1,72 @@
+# ci/jenkins/pod-template.yaml
+# Ephemeral Jenkins agent pod — one per pipeline run, deleted on completion.
+# Reference this from the Jenkins UI or from a shared library.
+
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    jenkins: agent
+spec:
+  serviceAccountName: ci-runner-sa
+  restartPolicy: Never
+
+  # All containers share the workspace volume
+  volumes:
+    - name: workspace
+      emptyDir: {}
+    - name: docker-sock
+      emptyDir: {}   # DinD writes socket here
+
+  containers:
+
+    # ── JNLP agent (required by Jenkins) ────────────────────────────────────
+    - name: jnlp
+      image: jenkins/inbound-agent:latest
+      resources:
+        requests: { cpu: "100m", memory: "256Mi" }
+        limits:   { cpu: "500m", memory: "512Mi" }
+      volumeMounts:
+        - name: workspace
+          mountPath: /home/jenkins/agent
+
+    # ── Node.js build environment ────────────────────────────────────────────
+    - name: node
+      image: node:20-alpine
+      command: [cat]
+      tty: true
+      resources:
+        requests: { cpu: "200m", memory: "512Mi" }
+        limits:   { cpu: "1",    memory: "1Gi"   }
+      volumeMounts:
+        - name: workspace
+          mountPath: /home/jenkins/agent
+
+    # ── Docker-in-Docker sidecar ─────────────────────────────────────────────
+    - name: dind
+      image: docker:24-dind
+      securityContext:
+        privileged: true
+      env:
+        - name: DOCKER_TLS_CERTDIR
+          value: ""
+      resources:
+        requests: { cpu: "200m", memory: "512Mi" }
+        limits:   { cpu: "1",    memory: "1Gi"   }
+      volumeMounts:
+        - name: workspace
+          mountPath: /home/jenkins/agent
+        - name: docker-sock
+          mountPath: /var/run
+
+    # ── kubectl + kustomize ──────────────────────────────────────────────────
+    - name: kubectl
+      image: bitnami/kubectl:latest
+      command: [cat]
+      tty: true
+      resources:
+        requests: { cpu: "50m",  memory: "64Mi"  }
+        limits:   { cpu: "200m", memory: "128Mi" }
+      volumeMounts:
+        - name: workspace
+          mountPath: /home/jenkins/agent

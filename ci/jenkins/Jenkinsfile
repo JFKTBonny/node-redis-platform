@@ -1,0 +1,198 @@
+// ci/jenkins/Jenkinsfile
+// Declarative pipeline — runs inside ephemeral Kubernetes pods
+
+def podTemplate = """
+apiVersion: v1
+kind: Pod
+spec:
+  serviceAccountName: ci-runner-sa
+  containers:
+    - name: node
+      image: node:20-alpine
+      command: [cat]
+      tty: true
+      resources:
+        limits: { cpu: "1", memory: "1Gi" }
+
+    - name: docker
+      image: docker:24-dind
+      securityContext:
+        privileged: true
+      env:
+        - name: DOCKER_TLS_CERTDIR
+          value: ""
+      resources:
+        limits: { cpu: "1", memory: "1Gi" }
+
+    - name: kubectl
+      image: bitnami/kubectl:latest
+      command: [cat]
+      tty: true
+"""
+
+pipeline {
+  agent {
+    kubernetes {
+      yaml podTemplate
+      defaultContainer 'node'
+    }
+  }
+
+  environment {
+    APP_NAME      = 'frontend'
+    IMAGE_REPO    = 'myorg/frontend'
+    STAGING_NS    = 'staging'
+    PROD_NS       = 'production'
+    COMMIT_SHA    = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
+    IMAGE_TAG     = "${IMAGE_REPO}:${COMMIT_SHA}"
+  }
+
+  options {
+    timeout(time: 30, unit: 'MINUTES')
+    buildDiscarder(logRotator(numToKeepStr: '20'))
+    disableConcurrentBuilds()
+    ansiColor('xterm')
+  }
+
+  stages {
+
+    // ── Install ──────────────────────────────────────────────────────────────
+    stage('Install') {
+      steps {
+        dir('frontend') {
+          sh 'npm ci'
+        }
+      }
+    }
+
+    // ── Parallel: Lint + Test ─────────────────────────────────────────────────
+    stage('Quality gates') {
+      parallel {
+        stage('Lint') {
+          steps {
+            dir('frontend') {
+              sh 'npm run lint'
+            }
+          }
+        }
+        stage('Test') {
+          steps {
+            dir('frontend') {
+              sh 'npm run test:cov'
+            }
+          }
+          post {
+            always {
+              junit 'frontend/coverage/junit.xml'
+              publishHTML([
+                allowMissing: false,
+                reportDir: 'frontend/coverage/lcov-report',
+                reportFiles: 'index.html',
+                reportName: 'Coverage Report'
+              ])
+            }
+          }
+        }
+      }
+    }
+
+    // ── Docker Build & Push ───────────────────────────────────────────────────
+    stage('Build & Push') {
+      when { branch 'main' }
+      steps {
+        container('docker') {
+          withCredentials([usernamePassword(
+            credentialsId: 'dockerhub-creds',
+            usernameVariable: 'DOCKER_USER',
+            passwordVariable: 'DOCKER_PASS'
+          )]) {
+            sh """
+              docker login -u \$DOCKER_USER -p \$DOCKER_PASS
+              docker build --target production \
+                --build-arg VCS_REF=${COMMIT_SHA} \
+                -t ${IMAGE_TAG} \
+                -t ${IMAGE_REPO}:latest \
+                frontend/
+              docker push ${IMAGE_TAG}
+              docker push ${IMAGE_REPO}:latest
+            """
+          }
+        }
+      }
+    }
+
+    // ── Deploy to Staging ─────────────────────────────────────────────────────
+    stage('Deploy → Staging') {
+      when { branch 'main' }
+      steps {
+        container('kubectl') {
+          withCredentials([file(credentialsId: 'kubeconfig-staging', variable: 'KUBECONFIG')]) {
+            sh """
+              cd k8s/overlays/staging
+              kustomize edit set image ${IMAGE_REPO}:${COMMIT_SHA}
+              kubectl apply -k . --namespace=${STAGING_NS}
+              kubectl rollout status deployment/${APP_NAME} \
+                --namespace=${STAGING_NS} --timeout=120s
+            """
+          }
+        }
+      }
+    }
+
+    // ── Smoke Test ────────────────────────────────────────────────────────────
+    stage('Smoke test') {
+      when { branch 'main' }
+      steps {
+        sh '''
+          sleep 10
+          curl -sf https://staging.example.com/health || exit 1
+          curl -sf https://staging.example.com/ready  || exit 1
+          echo "Smoke tests passed"
+        '''
+      }
+    }
+
+    // ── Deploy to Production ──────────────────────────────────────────────────
+    stage('Deploy → Production') {
+      when { branch 'main' }
+      input {
+        message "Deploy ${COMMIT_SHA} to production?"
+        ok "Deploy"
+        submitter "team-lead,devops"
+      }
+      steps {
+        container('kubectl') {
+          withCredentials([file(credentialsId: 'kubeconfig-prod', variable: 'KUBECONFIG')]) {
+            sh """
+              cd k8s/overlays/prod
+              kustomize edit set image ${IMAGE_REPO}:${COMMIT_SHA}
+              kubectl apply -k . --namespace=${PROD_NS}
+              kubectl rollout status deployment/${APP_NAME} \
+                --namespace=${PROD_NS} --timeout=180s
+            """
+          }
+        }
+      }
+    }
+  }
+
+  post {
+    success {
+      slackSend(
+        color: 'good',
+        channel: '#deployments',
+        message: ":white_check_mark: *${APP_NAME}* `${COMMIT_SHA}` deployed to production"
+      )
+    }
+    failure {
+      slackSend(
+        color: 'danger',
+        channel: '#deployments',
+        message: ":red_circle: *${APP_NAME}* build failed — <${BUILD_URL}|View logs>"
+      )
+    }
+    always {
+      cleanWs()
+    }
+  }
+}

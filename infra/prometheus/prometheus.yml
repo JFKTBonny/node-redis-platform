@@ -1,0 +1,39 @@
+global:
+  scrape_interval:     15s
+  evaluation_interval: 15s
+  scrape_timeout:      10s
+
+  external_labels:
+    cluster: local
+    env:     development
+
+rule_files:
+  - /etc/prometheus/alertrules.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: []   # wire up Alertmanager here in prod
+
+scrape_configs:
+
+  # ── Prometheus self-monitoring ───────────────────────────────────────────────
+  - job_name: prometheus
+    static_configs:
+      - targets: [localhost:9090]
+
+  # ── Frontend Node.js app ─────────────────────────────────────────────────────
+  - job_name: frontend
+    metrics_path: /metrics
+    static_configs:
+      - targets: [frontend:3000]
+        labels:
+          service: frontend
+          language: nodejs
+
+  # ── Redis exporter ───────────────────────────────────────────────────────────
+  - job_name: redis
+    static_configs:
+      - targets: [redis-exporter:9121]
+        labels:
+          service: redis

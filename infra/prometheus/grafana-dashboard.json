@@ -1,0 +1,123 @@
+{
+  "title": "node-redis-platform",
+  "uid": "node-redis-platform",
+  "schemaVersion": 38,
+  "version": 1,
+  "refresh": "15s",
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Request rate (req/s)",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 0, "w": 8, "h": 8 },
+      "targets": [{
+        "expr": "sum(rate(http_requests_total[1m])) by (route)",
+        "legendFormat": "{{ route }}"
+      }]
+    },
+    {
+      "id": 2,
+      "title": "Error rate (%)",
+      "type": "timeseries",
+      "gridPos": { "x": 8, "y": 0, "w": 8, "h": 8 },
+      "targets": [{
+        "expr": "100 * sum(rate(http_requests_total{status=~\"5..\"}[1m])) / sum(rate(http_requests_total[1m]))",
+        "legendFormat": "5xx %"
+      }],
+      "fieldConfig": {
+        "defaults": { "unit": "percent", "thresholds": {
+          "steps": [
+            { "color": "green", "value": 0 },
+            { "color": "yellow", "value": 1 },
+            { "color": "red", "value": 5 }
+          ]
+        }}
+      }
+    },
+    {
+      "id": 3,
+      "title": "Response time — p50 / p95 / p99",
+      "type": "timeseries",
+      "gridPos": { "x": 16, "y": 0, "w": 8, "h": 8 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum(rate(http_request_duration_seconds_bucket[5m])) by (le))",
+          "legendFormat": "p50"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket[5m])) by (le))",
+          "legendFormat": "p95"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket[5m])) by (le))",
+          "legendFormat": "p99"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s" } }
+    },
+    {
+      "id": 4,
+      "title": "Redis memory used",
+      "type": "gauge",
+      "gridPos": { "x": 0, "y": 8, "w": 6, "h": 6 },
+      "targets": [{
+        "expr": "redis_memory_used_bytes / redis_memory_max_bytes * 100",
+        "legendFormat": "Memory %"
+      }],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0, "max": 100,
+          "thresholds": {
+            "steps": [
+              { "color": "green",  "value": 0  },
+              { "color": "yellow", "value": 70 },
+              { "color": "red",    "value": 85 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 5,
+      "title": "Redis connected clients",
+      "type": "stat",
+      "gridPos": { "x": 6, "y": 8, "w": 6, "h": 6 },
+      "targets": [{
+        "expr": "redis_connected_clients",
+        "legendFormat": "Clients"
+      }]
+    },
+    {
+      "id": 6,
+      "title": "Redis ops/sec",
+      "type": "timeseries",
+      "gridPos": { "x": 12, "y": 8, "w": 12, "h": 6 },
+      "targets": [{
+        "expr": "rate(redis_commands_processed_total[1m])",
+        "legendFormat": "Commands/s"
+      }]
+    },
+    {
+      "id": 7,
+      "title": "Frontend replica count",
+      "type": "stat",
+      "gridPos": { "x": 0, "y": 14, "w": 6, "h": 4 },
+      "targets": [{
+        "expr": "kube_deployment_status_replicas_available{deployment=\"frontend\"}",
+        "legendFormat": "Available replicas"
+      }]
+    },
+    {
+      "id": 8,
+      "title": "Pod restarts",
+      "type": "timeseries",
+      "gridPos": { "x": 6, "y": 14, "w": 18, "h": 4 },
+      "targets": [{
+        "expr": "rate(kube_pod_container_status_restarts_total{namespace=~\"production|staging\"}[5m])",
+        "legendFormat": "{{ pod }}"
+      }]
+    }
+  ]
+}

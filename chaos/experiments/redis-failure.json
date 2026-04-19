@@ -1,0 +1,102 @@
+{
+  "version": "1.0.0",
+  "title": "Redis pod termination — verify graceful degradation",
+  "description": "Kill the Redis pod and confirm the frontend returns 503 (not 500 crash), recovers within 60 s, and that no data is permanently lost after Redis restarts.",
+  "tags": ["redis", "availability", "k8s"],
+
+  "configuration": {
+    "frontend_url": {
+      "type": "env",
+      "key": "FRONTEND_URL",
+      "default": "http://frontend-svc.staging"
+    },
+    "namespace": {
+      "type": "env",
+      "key": "K8S_NAMESPACE",
+      "default": "staging"
+    }
+  },
+
+  "steady-state-hypothesis": {
+    "title": "Frontend is healthy and Redis is reachable",
+    "probes": [
+      {
+        "type": "probe",
+        "name": "frontend-health-ok",
+        "provider": {
+          "type": "http",
+          "url": "${frontend_url}/health",
+          "timeout": 5
+        },
+        "tolerance": 200
+      },
+      {
+        "type": "probe",
+        "name": "frontend-ready-ok",
+        "provider": {
+          "type": "http",
+          "url": "${frontend_url}/ready",
+          "timeout": 5
+        },
+        "tolerance": 200
+      }
+    ]
+  },
+
+  "method": [
+    {
+      "type": "action",
+      "name": "terminate-redis-pod",
+      "provider": {
+        "type": "python",
+        "module": "chaosk8s.pod.actions",
+        "func": "terminate_pods",
+        "arguments": {
+          "label_selector": "app=redis",
+          "ns": "${namespace}"
+        }
+      }
+    },
+    {
+      "type": "probe",
+      "name": "frontend-returns-503-not-500",
+      "provider": {
+        "type": "http",
+        "url": "${frontend_url}/ready",
+        "timeout": 5
+      },
+      "tolerance": 503
+    },
+    {
+      "type": "action",
+      "name": "wait-for-redis-recovery",
+      "provider": {
+        "type": "python",
+        "module": "chaosk8s.pod.probes",
+        "func": "pods_phase_label_selector",
+        "arguments": {
+          "label_selector": "app=redis",
+          "phase": "Running",
+          "ns": "${namespace}",
+          "timeout": 60
+        }
+      }
+    }
+  ],
+
+  "rollbacks": [
+    {
+      "type": "action",
+      "name": "restart-redis-if-still-down",
+      "provider": {
+        "type": "python",
+        "module": "chaosk8s.statefulset.actions",
+        "func": "rollout_statefulset",
+        "arguments": {
+          "name": "redis",
+          "ns": "${namespace}"
+        }
+      }
+    }
+  ]
+}

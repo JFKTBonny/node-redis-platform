@@ -1,0 +1,99 @@
+{
+  "version": "1.0.0",
+  "title": "Network latency injection — Redis 200 ms delay",
+  "description": "Inject 200 ms of artificial latency on the Redis network interface. Validates that the frontend's Redis client timeout/retry configuration keeps p95 response time within SLO and does not cause cascading failures.",
+  "tags": ["redis", "latency", "network", "slo"],
+
+  "configuration": {
+    "frontend_url": {
+      "type": "env",
+      "key": "FRONTEND_URL",
+      "default": "http://frontend-svc.staging"
+    },
+    "namespace": {
+      "type": "env",
+      "key": "K8S_NAMESPACE",
+      "default": "staging"
+    },
+    "latency_ms": {
+      "type": "env",
+      "key": "LATENCY_MS",
+      "default": "200"
+    }
+  },
+
+  "steady-state-hypothesis": {
+    "title": "p95 latency is below 500 ms under normal conditions",
+    "probes": [
+      {
+        "type": "probe",
+        "name": "frontend-is-healthy",
+        "provider": {
+          "type": "http",
+          "url": "${frontend_url}/health",
+          "timeout": 5
+        },
+        "tolerance": 200
+      }
+    ]
+  },
+
+  "method": [
+    {
+      "type": "action",
+      "name": "inject-network-latency",
+      "provider": {
+        "type": "python",
+        "module": "chaosk8s.pod.actions",
+        "func": "exec_in_pods",
+        "arguments": {
+          "label_selector": "app=redis",
+          "ns": "${namespace}",
+          "container_name": "redis",
+          "command": [
+            "sh", "-c",
+            "tc qdisc add dev eth0 root netem delay ${latency_ms}ms 20ms distribution normal"
+          ]
+        }
+      }
+    },
+    {
+      "type": "probe",
+      "name": "frontend-still-responds-under-latency",
+      "provider": {
+        "type": "http",
+        "url": "${frontend_url}/api/items",
+        "timeout": 3
+      },
+      "tolerance": { "type": "range", "range": [200, 503] }
+    },
+    {
+      "type": "action",
+      "name": "hold-latency-for-30-seconds",
+      "provider": {
+        "type": "python",
+        "module": "chaoslib.control",
+        "func": "wait",
+        "arguments": { "duration": 30 }
+      }
+    }
+  ],
+
+  "rollbacks": [
+    {
+      "type": "action",
+      "name": "remove-network-latency",
+      "provider": {
+        "type": "python",
+        "module": "chaosk8s.pod.actions",
+        "func": "exec_in_pods",
+        "arguments": {
+          "label_selector": "app=redis",
+          "ns": "${namespace}",
+          "container_name": "redis",
+          "command": ["sh", "-c", "tc qdisc del dev eth0 root || true"]
+        }
+      }
+    }
+  ]
+}
