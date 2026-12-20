@@ -1,13 +1,13 @@
 # syntax=docker/dockerfile:1
 
 # ── Stage 1: production deps only ─────────────────────────────────────────────
-FROM node:20-alpine AS deps
+FROM node:26-alpine AS deps
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
 # ── Stage 2: development (hot-reload via nodemon) ─────────────────────────────
-FROM node:20-alpine AS development
+FROM node:26-alpine AS development
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci && npm cache clean --force
@@ -20,7 +20,7 @@ FROM development AS test
 CMD ["sh", "-c", "npm run lint && npm test"]
 
 # ── Stage 4: production ───────────────────────────────────────────────────────
-FROM node:20-alpine AS production
+FROM node:26-alpine AS production
 
 ARG VCS_REF=unknown
 ARG BUILD_DATE=unknown
