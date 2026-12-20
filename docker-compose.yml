@@ -59,7 +59,7 @@ services:
   # (which live in memory) come back after any restart. The healthcheck logs
   # in as app_user, so "healthy" means the ACLs are in place too.
   redis:
-    image: redis:7.2-alpine
+    image: redis:8.12-alpine
     container_name: redis
     restart: unless-stopped
     ports:
