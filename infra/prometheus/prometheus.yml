@@ -13,7 +13,7 @@ rule_files:
 alerting:
   alertmanagers:
     - static_configs:
-        - targets: []   # wire up Alertmanager here in prod
+        - targets: [alertmanager:9093]
 
 scrape_configs:
 

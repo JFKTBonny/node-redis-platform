@@ -1,38 +1,22 @@
 {
   "version": "1.0.0",
-  "title": "Network latency injection — Redis 200 ms delay",
-  "description": "Inject 200 ms of artificial latency on the Redis network interface. Validates that the frontend's Redis client timeout/retry configuration keeps p95 response time within SLO and does not cause cascading failures.",
+  "title": "Network latency to Redis — 200 ms delay stays within SLO",
+  "description": "Add 200 ms (±20 ms) latency to Redis's network traffic using Chaos Mesh (no tc or NET_ADMIN needed in the Redis container). The API must keep answering 200 within the 1 s p95 SLO, and the app's 2 s Redis command timeout must not trigger. Requires Chaos Mesh in the cluster (see README). Run with: chaos run --hypothesis-strategy=continuously --hypothesis-frequency=2 --fail-fast",
   "tags": ["redis", "latency", "network", "slo"],
 
   "configuration": {
-    "frontend_url": {
-      "type": "env",
-      "key": "FRONTEND_URL",
-      "default": "http://frontend-svc.staging"
-    },
-    "namespace": {
-      "type": "env",
-      "key": "K8S_NAMESPACE",
-      "default": "staging"
-    },
-    "latency_ms": {
-      "type": "env",
-      "key": "LATENCY_MS",
-      "default": "200"
-    }
+    "frontend_url": { "type": "env", "key": "FRONTEND_URL",  "default": "http://frontend-svc.staging" },
+    "namespace":    { "type": "env", "key": "K8S_NAMESPACE", "default": "staging" },
+    "latency":      { "type": "env", "key": "LATENCY",       "default": "200ms" }
   },
 
   "steady-state-hypothesis": {
-    "title": "p95 latency is below 500 ms under normal conditions",
+    "title": "API answers 200 within 1 s (the SlowResponseTime alert threshold)",
     "probes": [
       {
         "type": "probe",
-        "name": "frontend-is-healthy",
-        "provider": {
-          "type": "http",
-          "url": "${frontend_url}/health",
-          "timeout": 5
-        },
+        "name": "api-200-within-1s",
+        "provider": { "type": "http", "url": "${frontend_url}/api/items", "timeout": 1 },
         "tolerance": 200
       }
     ]
@@ -41,58 +25,35 @@
   "method": [
     {
       "type": "action",
-      "name": "inject-network-latency",
+      "name": "inject-redis-latency",
       "provider": {
         "type": "python",
-        "module": "chaosk8s.pod.actions",
-        "func": "exec_in_pods",
+        "module": "chaosk8s.chaosmesh.network.actions",
+        "func": "add_latency",
         "arguments": {
-          "label_selector": "app=redis",
+          "name": "redis-latency",
           "ns": "${namespace}",
-          "container_name": "redis",
-          "command": [
-            "sh", "-c",
-            "tc qdisc add dev eth0 root netem delay ${latency_ms}ms 20ms distribution normal"
-          ]
+          "namespaces_selectors": "${namespace}",
+          "label_selectors": "app=redis",
+          "mode": "all",
+          "direction": "to",
+          "latency": "${latency}",
+          "jitter": "20ms"
         }
-      }
-    },
-    {
-      "type": "probe",
-      "name": "frontend-still-responds-under-latency",
-      "provider": {
-        "type": "http",
-        "url": "${frontend_url}/api/items",
-        "timeout": 3
       },
-      "tolerance": { "type": "range", "range": [200, 503] }
-    },
-    {
-      "type": "action",
-      "name": "hold-latency-for-30-seconds",
-      "provider": {
-        "type": "python",
-        "module": "chaoslib.control",
-        "func": "wait",
-        "arguments": { "duration": 30 }
-      }
+      "pauses": { "after": 30 }
     }
   ],
 
   "rollbacks": [
     {
       "type": "action",
-      "name": "remove-network-latency",
+      "name": "remove-redis-latency",
       "provider": {
         "type": "python",
-        "module": "chaosk8s.pod.actions",
-        "func": "exec_in_pods",
-        "arguments": {
-          "label_selector": "app=redis",
-          "ns": "${namespace}",
-          "container_name": "redis",
-          "command": ["sh", "-c", "tc qdisc del dev eth0 root || true"]
-        }
+        "module": "chaosk8s.chaosmesh.network.actions",
+        "func": "delete_network_fault",
+        "arguments": { "name": "redis-latency", "ns": "${namespace}" }
       }
     }
   ]

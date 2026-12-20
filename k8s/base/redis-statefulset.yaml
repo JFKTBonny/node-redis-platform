@@ -6,7 +6,7 @@ metadata:
     app: redis
 spec:
   serviceName: redis-headless
-  replicas: 1
+  replicas: 1   # single instance: a restart means a short outage (see README)
   selector:
     matchLabels:
       app: redis
@@ -14,9 +14,24 @@ spec:
     metadata:
       labels:
         app: redis
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port:   "9121"
+        prometheus.io/path:   "/metrics"
+        # `kubectl logs/exec` target redis, not the exporter sidecar.
+        # (Pods roll on redis.conf / init.sh changes via the configMapGenerator hash.)
+        kubectl.kubernetes.io/default-container: redis
     spec:
+      automountServiceAccountToken: false
       terminationGracePeriodSeconds: 60
-      # Ensure Redis lands on a different node from the app
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999          # `redis` user in the official image
+        runAsGroup: 999
+        fsGroup: 999            # makes the PVC writable for that user
+        seccompProfile:
+          type: RuntimeDefault
+      # Prefer a different node from the app pods
       affinity:
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
@@ -28,43 +43,81 @@ spec:
                 topologyKey: kubernetes.io/hostname
       containers:
         - name: redis
-          image: redis:7-alpine
-          command:
-            - redis-server
-            - /usr/local/etc/redis/redis.conf
-            - --requirepass
-            - $(REDIS_PASSWORD)
+          image: redis:7.2-alpine
+          # init.sh (ACL users) runs alongside redis-server on every container
+          # start, so the in-memory ACLs return after any restart.
+          command: ["sh", "-c"]
+          args:
+            - sh /etc/redis/init.sh & exec redis-server /etc/redis/redis.conf --requirepass "$REDIS_PASSWORD"
           ports:
             - containerPort: 6379
               name: redis
           env:
             - name: REDIS_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: redis-secret
-                  key: password
+              valueFrom: { secretKeyRef: { name: redis-secret, key: password } }
+            - name: APP_REDIS_PASSWORD
+              valueFrom: { secretKeyRef: { name: redis-secret, key: app-password } }
+            - name: EXPORTER_REDIS_PASSWORD
+              valueFrom: { secretKeyRef: { name: redis-secret, key: exporter-password } }
           resources:
             requests:
               cpu: "100m"
-              memory: "256Mi"
+              memory: "320Mi"
             limits:
-              cpu: "500m"
-              memory: "512Mi"
+              memory: "512Mi"   # maxmemory is 256mb; headroom for fork on BGSAVE/AOF rewrite
+          # Probes run through `sh -c` so the password comes from the env var
+          # (Kubernetes does not expand $(VAR) inside probe commands).
           livenessProbe:
             exec:
-              command: ["redis-cli", "-a", "$(REDIS_PASSWORD)", "ping"]
+              command: ["sh", "-c", "REDISCLI_AUTH=\"$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
             initialDelaySeconds: 15
             periodSeconds: 10
+            timeoutSeconds: 3
+          # Ready only once the app's ACL user exists and can log in.
           readinessProbe:
             exec:
-              command: ["redis-cli", "-a", "$(REDIS_PASSWORD)", "ping"]
-            initialDelaySeconds: 5
+              command: ["sh", "-c", "redis-cli --user app_user --pass \"$APP_REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+            initialDelaySeconds: 3
             periodSeconds: 5
+            timeoutSeconds: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           volumeMounts:
             - name: redis-data
               mountPath: /data
             - name: redis-config
-              mountPath: /usr/local/etc/redis
+              mountPath: /etc/redis
+              readOnly: true
+
+        # Prometheus metrics for Redis (scraped via the pod annotations above)
+        - name: redis-exporter
+          image: oliver006/redis_exporter:v1.62.0
+          ports:
+            - containerPort: 9121
+              name: metrics
+          env:
+            - name: REDIS_ADDR
+              value: redis://127.0.0.1:6379
+            - name: REDIS_USER
+              value: redis_exporter
+            - name: REDIS_PASSWORD
+              valueFrom: { secretKeyRef: { name: redis-secret, key: exporter-password } }
+          resources:
+            requests:
+              cpu: "10m"
+              memory: "32Mi"
+            limits:
+              memory: "64Mi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsUser: 59000
+            runAsGroup: 59000
+            capabilities:
+              drop: ["ALL"]
       volumes:
         - name: redis-config
           configMap:

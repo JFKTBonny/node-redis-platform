@@ -1,6 +1,10 @@
 # ci/jenkins/pod-template.yaml
 # Ephemeral Jenkins agent pod — one per pipeline run, deleted on completion.
-# Reference this from the Jenkins UI or from a shared library.
+# Loaded by the Jenkinsfile (`yamlFile`). The Kubernetes plugin adds the jnlp
+# container's workspace volume to every container automatically.
+#
+# Requires: the ci-runner-sa ServiceAccount (k8s/rbac/ci-runner.yaml) in the
+# agent namespace, and permission to run one privileged container (DinD).
 
 apiVersion: v1
 kind: Pod
@@ -11,62 +15,49 @@ spec:
   serviceAccountName: ci-runner-sa
   restartPolicy: Never
 
-  # All containers share the workspace volume
-  volumes:
-    - name: workspace
-      emptyDir: {}
-    - name: docker-sock
-      emptyDir: {}   # DinD writes socket here
-
   containers:
 
     # ── JNLP agent (required by Jenkins) ────────────────────────────────────
     - name: jnlp
-      image: jenkins/inbound-agent:latest
+      image: jenkins/inbound-agent:3261.v9c670a_4748a_9-1
       resources:
         requests: { cpu: "100m", memory: "256Mi" }
-        limits:   { cpu: "500m", memory: "512Mi" }
-      volumeMounts:
-        - name: workspace
-          mountPath: /home/jenkins/agent
+        limits:   { memory: "512Mi" }
 
     # ── Node.js build environment ────────────────────────────────────────────
+    # Integration tests use testcontainers → talk to the DinD daemon below
+    # (containers in a pod share localhost).
     - name: node
       image: node:20-alpine
       command: [cat]
       tty: true
+      env:
+        - name: DOCKER_HOST
+          value: tcp://localhost:2375
+        - name: TESTCONTAINERS_HOST_OVERRIDE
+          value: localhost
       resources:
-        requests: { cpu: "200m", memory: "512Mi" }
-        limits:   { cpu: "1",    memory: "1Gi"   }
-      volumeMounts:
-        - name: workspace
-          mountPath: /home/jenkins/agent
+        requests: { cpu: "500m", memory: "512Mi" }
+        limits:   { memory: "1Gi" }
 
-    # ── Docker-in-Docker sidecar ─────────────────────────────────────────────
-    - name: dind
-      image: docker:24-dind
+    # ── Docker-in-Docker: image builds + testcontainers ──────────────────────
+    # TLS disabled: the daemon is only reachable inside this pod.
+    - name: docker
+      image: docker:27-dind
       securityContext:
         privileged: true
       env:
         - name: DOCKER_TLS_CERTDIR
           value: ""
       resources:
-        requests: { cpu: "200m", memory: "512Mi" }
-        limits:   { cpu: "1",    memory: "1Gi"   }
-      volumeMounts:
-        - name: workspace
-          mountPath: /home/jenkins/agent
-        - name: docker-sock
-          mountPath: /var/run
+        requests: { cpu: "500m", memory: "512Mi" }
+        limits:   { memory: "2Gi" }
 
-    # ── kubectl + kustomize ──────────────────────────────────────────────────
+    # ── kubectl + kustomize + curl ───────────────────────────────────────────
     - name: kubectl
-      image: bitnami/kubectl:latest
+      image: alpine/k8s:1.31.4
       command: [cat]
       tty: true
       resources:
-        requests: { cpu: "50m",  memory: "64Mi"  }
-        limits:   { cpu: "200m", memory: "128Mi" }
-      volumeMounts:
-        - name: workspace
-          mountPath: /home/jenkins/agent
+        requests: { cpu: "50m",  memory: "64Mi" }
+        limits:   { memory: "256Mi" }

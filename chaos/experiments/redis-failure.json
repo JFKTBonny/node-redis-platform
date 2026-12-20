@@ -1,9 +1,13 @@
 {
   "version": "1.0.0",
-  "title": "Redis pod termination — verify graceful degradation",
-  "description": "Kill the Redis pod and confirm the frontend returns 503 (not 500 crash), recovers within 60 s, and that no data is permanently lost after Redis restarts.",
-  "tags": ["redis", "availability", "k8s"],
-
+  "title": "Redis pod crash — graceful degradation, recovery and persistence",
+  "description": "Hard-kill the Redis pod. While it is down, clients must get 503 (never 500): either from the app (Redis errors map to 503) or from the Service once every frontend pod reports not-ready. Afterwards the service must recover on its own and data written before the crash must still be there (AOF persistence). Run with: chaos run --hypothesis-strategy=continuously --hypothesis-frequency=2 --fail-fast — the hypothesis is then also enforced DURING the outage (Chaos Toolkit only records method-probe tolerances; it is the hypothesis that fails a run).",
+  "tags": [
+    "redis",
+    "availability",
+    "persistence",
+    "k8s"
+  ],
   "configuration": {
     "frontend_url": {
       "type": "env",
@@ -16,50 +20,69 @@
       "default": "staging"
     }
   },
-
   "steady-state-hypothesis": {
-    "title": "Frontend is healthy and Redis is reachable",
+    "title": "Clients never see a 500 — 503 is the accepted degraded answer",
     "probes": [
       {
         "type": "probe",
-        "name": "frontend-health-ok",
+        "name": "api-answers-200-404-or-503",
         "provider": {
           "type": "http",
-          "url": "${frontend_url}/health",
+          "url": "${frontend_url}/api/items/chaos-sentinel",
           "timeout": 5
         },
-        "tolerance": 200
-      },
-      {
-        "type": "probe",
-        "name": "frontend-ready-ok",
-        "provider": {
-          "type": "http",
-          "url": "${frontend_url}/ready",
-          "timeout": 5
-        },
-        "tolerance": 200
+        "tolerance": [
+          200,
+          404,
+          503
+        ]
       }
     ]
   },
-
   "method": [
     {
       "type": "action",
-      "name": "terminate-redis-pod",
+      "name": "write-sentinel-item",
+      "provider": {
+        "type": "python",
+        "module": "chaosk8s.pod.actions",
+        "func": "exec_in_pods",
+        "arguments": {
+          "label_selector": "app=redis",
+          "ns": "${namespace}",
+          "container_name": "redis",
+          "cmd": [
+            "sh",
+            "-c",
+            "REDISCLI_AUTH=\"$REDIS_PASSWORD\" redis-cli SET items:chaos-sentinel '{\"name\":\"chaos-sentinel\",\"value\":1}' EX 3600"
+          ],
+          "qty": 1
+        }
+      },
+      "pauses": {
+        "after": 3
+      }
+    },
+    {
+      "type": "action",
+      "name": "hard-kill-redis-pod",
       "provider": {
         "type": "python",
         "module": "chaosk8s.pod.actions",
         "func": "terminate_pods",
         "arguments": {
           "label_selector": "app=redis",
-          "ns": "${namespace}"
+          "ns": "${namespace}",
+          "grace_period": 0
         }
+      },
+      "pauses": {
+        "after": 3
       }
     },
     {
       "type": "probe",
-      "name": "frontend-returns-503-not-500",
+      "name": "readiness-reports-503-during-outage",
       "provider": {
         "type": "http",
         "url": "${frontend_url}/ready",
@@ -68,35 +91,40 @@
       "tolerance": 503
     },
     {
-      "type": "action",
-      "name": "wait-for-redis-recovery",
+      "type": "probe",
+      "name": "redis-pod-ready-again",
       "provider": {
         "type": "python",
         "module": "chaosk8s.pod.probes",
-        "func": "pods_phase_label_selector",
+        "func": "pods_in_conditions",
         "arguments": {
           "label_selector": "app=redis",
-          "phase": "Running",
           "ns": "${namespace}",
-          "timeout": 60
+          "conditions": [
+            {
+              "type": "Ready",
+              "status": "True"
+            }
+          ],
+          "raise_on_invalid_conditions": false
         }
+      },
+      "tolerance": true,
+      "pauses": {
+        "before": 45,
+        "after": 5
       }
+    },
+    {
+      "type": "probe",
+      "name": "sentinel-survived-the-crash",
+      "provider": {
+        "type": "http",
+        "url": "${frontend_url}/api/items/chaos-sentinel",
+        "timeout": 5
+      },
+      "tolerance": 200
     }
   ],
-
-  "rollbacks": [
-    {
-      "type": "action",
-      "name": "restart-redis-if-still-down",
-      "provider": {
-        "type": "python",
-        "module": "chaosk8s.statefulset.actions",
-        "func": "rollout_statefulset",
-        "arguments": {
-          "name": "redis",
-          "ns": "${namespace}"
-        }
-      }
-    }
-  ]
+  "rollbacks": []
 }

@@ -1,9 +1,11 @@
 ---
+# Drone pipeline (Kubernetes runner). Point the repo's "Configuration" setting
+# at ci/drone/.drone.yml. The repo must be marked Trusted: the DinD service
+# used by integration tests runs privileged.
 kind: pipeline
 type: kubernetes
 name: node-redis-platform
 
-# Trigger on pushes to main and any pull request
 trigger:
   branch:
     - main
@@ -12,20 +14,28 @@ trigger:
     - push
     - pull_request
 
-# Share workspace across all steps
 workspace:
   path: /drone/src
 
+# Docker daemon for testcontainers. Pipeline containers share the pod's
+# network namespace, so it is reachable at localhost.
+services:
+  - name: docker
+    image: docker:27-dind
+    privileged: true
+    environment:
+      DOCKER_TLS_CERTDIR: ""
+
 steps:
 
-  # ── 1. Install dependencies ──────────────────────────────────────────────────
+  # ── 1. Install dependencies ─────────────────────────────────────────────────
   - name: install
     image: node:20-alpine
     commands:
       - cd frontend
       - npm ci
 
-  # ── 2. Lint ──────────────────────────────────────────────────────────────────
+  # ── 2. Lint ─────────────────────────────────────────────────────────────────
   - name: lint
     image: node:20-alpine
     commands:
@@ -33,24 +43,28 @@ steps:
       - npm run lint
     depends_on: [install]
 
-  # ── 3. Unit + integration tests ──────────────────────────────────────────────
+  # ── 3. Integration tests (real Redis via testcontainers → DinD) ─────────────
   - name: test
     image: node:20-alpine
     environment:
-      NODE_ENV: test
+      DOCKER_HOST: tcp://localhost:2375
+      TESTCONTAINERS_HOST_OVERRIDE: localhost
     commands:
+      - apk add --no-cache docker-cli >/dev/null
+      - until docker info >/dev/null 2>&1; do sleep 1; done
       - cd frontend
       - npm run test:cov
     depends_on: [install]
 
-  # ── 4. Build & push Docker image (main branch only) ──────────────────────────
+  # ── 4. Build & push Docker image (main branch only) ─────────────────────────
   - name: build-push
-    image: plugins/docker
+    image: plugins/docker:20
     settings:
       repo: myorg/frontend
       tags:
         - latest
-        - "${DRONE_COMMIT_SHA:0:8}"
+        - "${DRONE_COMMIT_SHA:0:7}"
+      context: frontend
       dockerfile: frontend/Dockerfile
       target: production
       username:
@@ -65,9 +79,10 @@ steps:
       event: [push]
     depends_on: [lint, test]
 
-  # ── 5. Deploy to staging ─────────────────────────────────────────────────────
+  # ── 5. Deploy to staging ────────────────────────────────────────────────────
+  # redis-secret must already exist in the namespace (see README "Secrets").
   - name: deploy-staging
-    image: bitnami/kubectl:latest
+    image: alpine/k8s:1.31.4      # kubectl + kustomize
     environment:
       KUBECONFIG_DATA:
         from_secret: kubeconfig_staging
@@ -75,29 +90,30 @@ steps:
       - echo "$KUBECONFIG_DATA" | base64 -d > /tmp/kubeconfig
       - export KUBECONFIG=/tmp/kubeconfig
       - cd k8s/overlays/staging
-      - kustomize edit set image myorg/frontend:${DRONE_COMMIT_SHA:0:8}
+      - kustomize edit set image myorg/frontend:${DRONE_COMMIT_SHA:0:7}
       - kubectl apply -k .
-      - kubectl rollout status deployment/frontend -n staging --timeout=120s
+      - kubectl rollout status deployment/frontend -n staging --timeout=180s
     when:
       branch: [main]
       event: [push]
     depends_on: [build-push]
 
-  # ── 6. Smoke test staging ─────────────────────────────────────────────────────
+  # ── 6. Smoke test staging ───────────────────────────────────────────────────
   - name: smoke-test
-    image: curlimages/curl:latest
+    image: curlimages/curl:8.10.1
     commands:
-      - sleep 10
-      - curl -sf https://staging.example.com/health
-      - curl -sf https://staging.example.com/ready
+      - curl -sf --retry 10 --retry-delay 3 --retry-all-errors https://staging.example.com/health
+      - curl -sf --retry 10 --retry-delay 3 --retry-all-errors https://staging.example.com/ready
     when:
       branch: [main]
       event: [push]
     depends_on: [deploy-staging]
 
-  # ── 7. Deploy to production (main only, after smoke test) ─────────────────────
+  # ── 7. Deploy to production (main only, after smoke test) ───────────────────
+  # For a manual gate, use `drone build promote <repo> <build> production`
+  # with `event: [promote]` + `target: [production]` instead of `push`.
   - name: deploy-prod
-    image: bitnami/kubectl:latest
+    image: alpine/k8s:1.31.4
     environment:
       KUBECONFIG_DATA:
         from_secret: kubeconfig_prod
@@ -105,17 +121,17 @@ steps:
       - echo "$KUBECONFIG_DATA" | base64 -d > /tmp/kubeconfig
       - export KUBECONFIG=/tmp/kubeconfig
       - cd k8s/overlays/prod
-      - kustomize edit set image myorg/frontend:${DRONE_COMMIT_SHA:0:8}
+      - kustomize edit set image myorg/frontend:${DRONE_COMMIT_SHA:0:7}
       - kubectl apply -k .
-      - kubectl rollout status deployment/frontend -n production --timeout=180s
+      - kubectl rollout status deployment/frontend -n production --timeout=300s
     when:
       branch: [main]
       event: [push]
     depends_on: [smoke-test]
 
-  # ── 8. Notify on failure ──────────────────────────────────────────────────────
+  # ── 8. Notify on failure ────────────────────────────────────────────────────
   - name: notify-failure
-    image: plugins/slack
+    image: plugins/slack:1.4.1
     settings:
       webhook:
         from_secret: slack_webhook
@@ -130,7 +146,7 @@ steps:
       - deploy-prod
 
 ---
-# RBAC for the Drone runner pod in Kubernetes
+# Secrets pulled from Vault (requires the drone-vault secret extension)
 kind: secret
 name: kubeconfig_staging
 get:

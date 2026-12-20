@@ -1,50 +1,25 @@
 // ci/jenkins/Jenkinsfile
-// Declarative pipeline — runs inside ephemeral Kubernetes pods
-
-def podTemplate = """
-apiVersion: v1
-kind: Pod
-spec:
-  serviceAccountName: ci-runner-sa
-  containers:
-    - name: node
-      image: node:20-alpine
-      command: [cat]
-      tty: true
-      resources:
-        limits: { cpu: "1", memory: "1Gi" }
-
-    - name: docker
-      image: docker:24-dind
-      securityContext:
-        privileged: true
-      env:
-        - name: DOCKER_TLS_CERTDIR
-          value: ""
-      resources:
-        limits: { cpu: "1", memory: "1Gi" }
-
-    - name: kubectl
-      image: bitnami/kubectl:latest
-      command: [cat]
-      tty: true
-"""
+// Declarative pipeline — runs inside an ephemeral Kubernetes pod defined in
+// ci/jenkins/pod-template.yaml (set this file as the job's Script Path).
+//
+// Required plugins: kubernetes, junit, htmlpublisher,
+//                   slack, ansicolor, ws-cleanup
+// Required credentials: dockerhub-creds (username/password),
+//                       kubeconfig-staging, kubeconfig-prod (secret files)
 
 pipeline {
   agent {
     kubernetes {
-      yaml podTemplate
+      yamlFile 'ci/jenkins/pod-template.yaml'
       defaultContainer 'node'
     }
   }
 
   environment {
-    APP_NAME      = 'frontend'
-    IMAGE_REPO    = 'myorg/frontend'
-    STAGING_NS    = 'staging'
-    PROD_NS       = 'production'
-    COMMIT_SHA    = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
-    IMAGE_TAG     = "${IMAGE_REPO}:${COMMIT_SHA}"
+    APP_NAME   = 'frontend'
+    IMAGE_REPO = 'myorg/frontend'
+    STAGING_NS = 'staging'
+    PROD_NS    = 'production'
   }
 
   options {
@@ -56,6 +31,18 @@ pipeline {
 
   stages {
 
+    // ── Init ─────────────────────────────────────────────────────────────────
+    stage('Init') {
+      steps {
+        script {
+          // GIT_COMMIT is set by the SCM checkout; node:20-alpine has no git binary
+          env.COMMIT_SHA = env.GIT_COMMIT.take(7)
+          env.IMAGE_TAG  = "${env.IMAGE_REPO}:${env.COMMIT_SHA}"
+        }
+        echo "Building ${env.IMAGE_TAG}"
+      }
+    }
+
     // ── Install ──────────────────────────────────────────────────────────────
     stage('Install') {
       steps {
@@ -65,7 +52,7 @@ pipeline {
       }
     }
 
-    // ── Parallel: Lint + Test ─────────────────────────────────────────────────
+    // ── Parallel: Lint + Test ────────────────────────────────────────────────
     stage('Quality gates') {
       parallel {
         stage('Lint') {
@@ -77,15 +64,21 @@ pipeline {
         }
         stage('Test') {
           steps {
+            // testcontainers reaches the DinD sidecar via DOCKER_HOST (pod template)
+            container('docker') {
+              sh 'until docker info >/dev/null 2>&1; do sleep 1; done'
+            }
             dir('frontend') {
               sh 'npm run test:cov'
             }
           }
           post {
             always {
-              junit 'frontend/coverage/junit.xml'
+              junit 'frontend/coverage/junit.xml'   // written by jest-junit
               publishHTML([
-                allowMissing: false,
+                allowMissing: true,
+                alwaysLinkToLastBuild: true,
+                keepAll: true,
                 reportDir: 'frontend/coverage/lcov-report',
                 reportFiles: 'index.html',
                 reportName: 'Coverage Report'
@@ -96,7 +89,7 @@ pipeline {
       }
     }
 
-    // ── Docker Build & Push ───────────────────────────────────────────────────
+    // ── Docker Build & Push ──────────────────────────────────────────────────
     stage('Build & Push') {
       when { branch 'main' }
       steps {
@@ -106,70 +99,74 @@ pipeline {
             usernameVariable: 'DOCKER_USER',
             passwordVariable: 'DOCKER_PASS'
           )]) {
-            sh """
-              docker login -u \$DOCKER_USER -p \$DOCKER_PASS
+            // single quotes: secrets are expanded by the shell, never by Groovy
+            sh '''
+              echo "$DOCKER_PASS" | docker login -u "$DOCKER_USER" --password-stdin
               docker build --target production \
-                --build-arg VCS_REF=${COMMIT_SHA} \
-                -t ${IMAGE_TAG} \
-                -t ${IMAGE_REPO}:latest \
+                --build-arg VCS_REF="$GIT_COMMIT" \
+                -t "$IMAGE_TAG" \
+                -t "$IMAGE_REPO:latest" \
                 frontend/
-              docker push ${IMAGE_TAG}
-              docker push ${IMAGE_REPO}:latest
-            """
+              docker push "$IMAGE_TAG"
+              docker push "$IMAGE_REPO:latest"
+            '''
           }
         }
       }
     }
 
-    // ── Deploy to Staging ─────────────────────────────────────────────────────
+    // ── Deploy to Staging ────────────────────────────────────────────────────
+    // redis-secret must already exist in the namespace (see README "Secrets").
     stage('Deploy → Staging') {
       when { branch 'main' }
       steps {
         container('kubectl') {
           withCredentials([file(credentialsId: 'kubeconfig-staging', variable: 'KUBECONFIG')]) {
-            sh """
+            sh '''
               cd k8s/overlays/staging
-              kustomize edit set image ${IMAGE_REPO}:${COMMIT_SHA}
-              kubectl apply -k . --namespace=${STAGING_NS}
-              kubectl rollout status deployment/${APP_NAME} \
-                --namespace=${STAGING_NS} --timeout=120s
-            """
+              kustomize edit set image "$IMAGE_TAG"
+              kubectl apply -k .
+              kubectl rollout status deployment/"$APP_NAME" -n "$STAGING_NS" --timeout=180s
+            '''
           }
         }
       }
     }
 
-    // ── Smoke Test ────────────────────────────────────────────────────────────
+    // ── Smoke Test ───────────────────────────────────────────────────────────
     stage('Smoke test') {
       when { branch 'main' }
       steps {
-        sh '''
-          sleep 10
-          curl -sf https://staging.example.com/health || exit 1
-          curl -sf https://staging.example.com/ready  || exit 1
-          echo "Smoke tests passed"
-        '''
+        container('kubectl') {   // has curl; node:20-alpine does not
+          sh '''
+            curl -sf --retry 10 --retry-delay 3 --retry-all-errors https://staging.example.com/health
+            curl -sf --retry 10 --retry-delay 3 --retry-all-errors https://staging.example.com/ready
+            echo "Smoke tests passed"
+          '''
+        }
       }
     }
 
-    // ── Deploy to Production ──────────────────────────────────────────────────
+    // ── Deploy to Production (manual gate) ───────────────────────────────────
     stage('Deploy → Production') {
-      when { branch 'main' }
+      when {
+        beforeInput true      // don't wait for approval on non-main branches
+        branch 'main'
+      }
       input {
-        message "Deploy ${COMMIT_SHA} to production?"
+        message "Deploy ${env.COMMIT_SHA} to production?"
         ok "Deploy"
         submitter "team-lead,devops"
       }
       steps {
         container('kubectl') {
           withCredentials([file(credentialsId: 'kubeconfig-prod', variable: 'KUBECONFIG')]) {
-            sh """
+            sh '''
               cd k8s/overlays/prod
-              kustomize edit set image ${IMAGE_REPO}:${COMMIT_SHA}
-              kubectl apply -k . --namespace=${PROD_NS}
-              kubectl rollout status deployment/${APP_NAME} \
-                --namespace=${PROD_NS} --timeout=180s
-            """
+              kustomize edit set image "$IMAGE_TAG"
+              kubectl apply -k .
+              kubectl rollout status deployment/"$APP_NAME" -n "$PROD_NS" --timeout=300s
+            '''
           }
         }
       }
@@ -178,17 +175,21 @@ pipeline {
 
   post {
     success {
-      slackSend(
-        color: 'good',
-        channel: '#deployments',
-        message: ":white_check_mark: *${APP_NAME}* `${COMMIT_SHA}` deployed to production"
-      )
+      script {
+        if (env.BRANCH_NAME == 'main') {
+          slackSend(
+            color: 'good',
+            channel: '#deployments',
+            message: ":white_check_mark: *${env.APP_NAME}* `${env.COMMIT_SHA}` deployed to production"
+          )
+        }
+      }
     }
     failure {
       slackSend(
         color: 'danger',
         channel: '#deployments',
-        message: ":red_circle: *${APP_NAME}* build failed — <${BUILD_URL}|View logs>"
+        message: ":red_circle: *${env.APP_NAME}* build failed on `${env.BRANCH_NAME}` — <${env.BUILD_URL}|View logs>"
       )
     }
     always {

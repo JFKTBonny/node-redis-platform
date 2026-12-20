@@ -1,0 +1,254 @@
+name: CI / CD
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+env:
+  IMAGE_REPO: myorg/frontend
+  NODE_VERSION: "20"
+
+permissions:
+  contents: read
+
+# One run per ref; a newer push cancels an older in-progress run (deploys excepted).
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+
+  # ── Lint & Test ──────────────────────────────────────────────────────────────
+  test:
+    name: Lint + Test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - run: npm ci
+      - run: npm run lint
+      # Integration tests start a real Redis via testcontainers (Docker is
+      # available on GitHub-hosted Ubuntu runners).
+      - run: npm run test:cov
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: frontend/coverage/
+          retention-days: 7
+
+  # ── Validate infrastructure config ───────────────────────────────────────────
+  validate:
+    name: Validate k8s + Prometheus config
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build kustomize overlays
+        run: |
+          for dir in k8s/overlays/staging k8s/overlays/prod infra/efk; do
+            echo "::group::$dir"; kubectl kustomize "$dir" > /dev/null && echo "ok"; echo "::endgroup::"
+          done
+
+      - name: Prometheus rules (check + unit tests)
+        run: |
+          docker run --rm -v "$PWD/infra/prometheus:/p:ro" --entrypoint promtool \
+            prom/prometheus:v2.53.2 check rules /p/alertrules.yml
+          docker run --rm -v "$PWD/infra/prometheus:/p:ro" -w /p --entrypoint promtool \
+            prom/prometheus:v2.53.2 test rules alertrules.test.yml
+
+      - name: Alertmanager config
+        run: |
+          docker run --rm -v "$PWD/infra/prometheus:/p:ro" --entrypoint amtool \
+            prom/alertmanager:v0.27.0 check-config /p/alertmanager.yml
+
+  # ── End-to-end: deploy the staging overlay to a throwaway kind cluster ──────
+  e2e:
+    name: E2E on kind
+    runs-on: ubuntu-latest
+    needs: [test, validate]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: e2e
+
+      - name: Build image and load it into kind
+        run: |
+          docker build --target production -t "$IMAGE_REPO:e2e" frontend/
+          kind load docker-image "$IMAGE_REPO:e2e" --name e2e
+
+      - name: Create namespace + secret
+        run: |
+          kubectl create namespace staging
+          P=$(openssl rand -hex 16); A=$(openssl rand -hex 16); E=$(openssl rand -hex 16)
+          kubectl -n staging create secret generic redis-secret \
+            --from-literal=password="$P" \
+            --from-literal=app-password="$A" \
+            --from-literal=exporter-password="$E" \
+            --from-literal=url="redis://app_user:$A@redis-headless:6379"
+
+      - name: Apply staging overlay (image pinned to the e2e build)
+        run: |
+          cd k8s/overlays/staging
+          kustomize edit set image "$IMAGE_REPO:e2e"
+          kubectl apply -k .
+          kubectl -n staging rollout status statefulset/redis   --timeout=180s
+          kubectl -n staging rollout status deployment/frontend --timeout=180s
+
+      - name: Smoke test
+        run: |
+          kubectl -n staging port-forward svc/frontend-svc 8080:80 &
+          sleep 3
+          curl -sf localhost:8080/health
+          curl -sf localhost:8080/ready
+          id=$(curl -sf -XPOST localhost:8080/api/items -H 'content-type: application/json' \
+                 -d '{"name":"e2e","value":1}' | jq -r .id)
+          curl -sf "localhost:8080/api/items/$id" | jq -e '.name == "e2e"'
+          curl -sf -XDELETE "localhost:8080/api/items/$id"
+
+      - name: Dump state on failure
+        if: failure()
+        run: |
+          kubectl -n staging get all,events
+          kubectl -n staging logs deploy/frontend --all-containers --tail=100 || true
+          kubectl -n staging logs statefulset/redis --all-containers --tail=100 || true
+
+  # ── Build, scan & push ───────────────────────────────────────────────────────
+  build:
+    name: Build, scan & push image
+    runs-on: ubuntu-latest
+    needs: e2e
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    outputs:
+      image_tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Deploys use the immutable commit tag, never `latest`
+      - id: tag
+        run: echo "tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build (load locally for scanning)
+        uses: docker/build-push-action@v6
+        with:
+          context: frontend
+          target: production
+          load: true
+          tags: ${{ env.IMAGE_REPO }}:${{ steps.tag.outputs.tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            VCS_REF=${{ github.sha }}
+            BUILD_DATE=${{ github.event.head_commit.timestamp }}
+
+      - name: Scan image (fail on fixable HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE_REPO }}:${{ steps.tag.outputs.tag }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Push
+        uses: docker/build-push-action@v6
+        with:
+          context: frontend
+          target: production
+          push: true
+          tags: |
+            ${{ env.IMAGE_REPO }}:${{ steps.tag.outputs.tag }}
+            ${{ env.IMAGE_REPO }}:latest
+          cache-from: type=gha
+          build-args: |
+            VCS_REF=${{ github.sha }}
+            BUILD_DATE=${{ github.event.head_commit.timestamp }}
+
+  # ── Deploy Staging ───────────────────────────────────────────────────────────
+  deploy-staging:
+    name: Deploy → Staging
+    runs-on: ubuntu-latest
+    needs: build
+    concurrency: deploy-staging
+    environment:
+      name: staging
+      url: https://staging.example.com
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure kubectl (staging)
+        run: |
+          echo "${{ secrets.KUBECONFIG_STAGING }}" | base64 -d > "$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+
+      # redis-secret must already exist in the namespace (see README "Secrets")
+      - name: Update image tag + apply
+        run: |
+          cd k8s/overlays/staging
+          kustomize edit set image "$IMAGE_REPO:${{ needs.build.outputs.image_tag }}"
+          kubectl apply -k .
+          kubectl rollout status deployment/frontend -n staging --timeout=180s
+
+      - name: Smoke test
+        run: |
+          curl -sf --retry 10 --retry-delay 3 --retry-all-errors https://staging.example.com/health
+          curl -sf --retry 10 --retry-delay 3 --retry-all-errors https://staging.example.com/ready
+
+  # ── Deploy Production ────────────────────────────────────────────────────────
+  # Gate with required reviewers on the `production` environment
+  # (Settings → Environments) for a manual approval step.
+  deploy-prod:
+    name: Deploy → Production
+    runs-on: ubuntu-latest
+    needs: [build, deploy-staging]
+    concurrency: deploy-production
+    environment:
+      name: production
+      url: https://app.example.com
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure kubectl (prod)
+        run: |
+          echo "${{ secrets.KUBECONFIG_PROD }}" | base64 -d > "$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+
+      - name: Update image tag + apply
+        run: |
+          cd k8s/overlays/prod
+          kustomize edit set image "$IMAGE_REPO:${{ needs.build.outputs.image_tag }}"
+          kubectl apply -k .
+          kubectl rollout status deployment/frontend -n production --timeout=300s
+
+      - name: Notify Slack
+        if: always()
+        uses: slackapi/slack-github-action@v2.1.1
+        with:
+          webhook: ${{ secrets.SLACK_WEBHOOK }}
+          webhook-type: incoming-webhook
+          payload: |
+            text: "${{ job.status == 'success' && ':rocket:' || ':red_circle:' }} *frontend* `${{ needs.build.outputs.image_tag }}` production deploy: ${{ job.status }}"

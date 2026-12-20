@@ -1,48 +1,22 @@
 {
   "version": "1.0.0",
-  "title": "Frontend pod eviction — HPA recovery time",
-  "description": "Evict 50% of frontend pods simultaneously and verify that the HPA brings the replica count back to the configured minimum within 90 seconds, and that the service remains accessible throughout.",
-  "tags": ["frontend", "hpa", "availability", "k8s"],
+  "title": "Frontend pod loss — service stays up, Deployment restores replicas",
+  "description": "Kill one frontend pod (half of a 2-replica deployment). The remaining pod(s) must keep serving with no 5xx, and the Deployment controller (not the HPA) must bring the replica count back. Needs >= MIN_PODS ready replicas to start: production (HPA min 3) qualifies; in staging (HPA min 1) scale up first. Run with: chaos run --hypothesis-strategy=continuously --hypothesis-frequency=1 --fail-fast",
+  "tags": ["frontend", "availability", "k8s"],
 
   "configuration": {
-    "frontend_url": {
-      "type": "env",
-      "key": "FRONTEND_URL",
-      "default": "http://frontend-svc.staging"
-    },
-    "namespace": {
-      "type": "env",
-      "key": "K8S_NAMESPACE",
-      "default": "staging"
-    }
+    "frontend_url": { "type": "env", "key": "FRONTEND_URL",  "default": "http://frontend-svc.staging" },
+    "namespace":    { "type": "env", "key": "K8S_NAMESPACE", "default": "staging" },
+    "min_pods":     { "type": "env", "key": "MIN_PODS",      "default": 2, "env_var_type": "int" }
   },
 
   "steady-state-hypothesis": {
-    "title": "At least 2 frontend pods are running",
+    "title": "The API keeps answering 200 while a pod is lost",
     "probes": [
       {
         "type": "probe",
-        "name": "frontend-pods-running",
-        "provider": {
-          "type": "python",
-          "module": "chaosk8s.pod.probes",
-          "func": "pods_phase_label_selector",
-          "arguments": {
-            "label_selector": "app=frontend",
-            "phase": "Running",
-            "ns": "${namespace}"
-          }
-        },
-        "tolerance": true
-      },
-      {
-        "type": "probe",
-        "name": "service-is-reachable",
-        "provider": {
-          "type": "http",
-          "url": "${frontend_url}/health",
-          "timeout": 5
-        },
+        "name": "api-serves-200",
+        "provider": { "type": "http", "url": "${frontend_url}/api/items", "timeout": 3 },
         "tolerance": 200
       }
     ]
@@ -50,52 +24,35 @@
 
   "method": [
     {
+      "type": "probe",
+      "name": "enough-replicas-before",
+      "provider": {
+        "type": "python",
+        "module": "chaosk8s.pod.probes",
+        "func": "count_min_pods",
+        "arguments": { "label_selector": "app=frontend", "min_count": "${min_pods}", "ns": "${namespace}" }
+      },
+      "tolerance": true
+    },
+    {
       "type": "action",
-      "name": "evict-half-of-frontend-pods",
+      "name": "kill-one-frontend-pod",
       "provider": {
         "type": "python",
         "module": "chaosk8s.pod.actions",
         "func": "terminate_pods",
-        "arguments": {
-          "label_selector": "app=frontend",
-          "ns": "${namespace}",
-          "qty": 1,
-          "rand": true
-        }
-      }
-    },
-    {
-      "type": "probe",
-      "name": "service-still-responds-during-eviction",
-      "provider": {
-        "type": "http",
-        "url": "${frontend_url}/health",
-        "timeout": 5
+        "arguments": { "label_selector": "app=frontend", "ns": "${namespace}", "qty": 1, "rand": true, "grace_period": 0 }
       },
-      "tolerance": { "type": "range", "range": [200, 503] }
-    },
-    {
-      "type": "action",
-      "name": "wait-for-hpa-to-recover",
-      "provider": {
-        "type": "python",
-        "module": "chaoslib.control",
-        "func": "wait",
-        "arguments": { "duration": 90 }
-      }
+      "pauses": { "after": 30 }
     },
     {
       "type": "probe",
-      "name": "replicas-recovered",
+      "name": "replicas-restored",
       "provider": {
         "type": "python",
         "module": "chaosk8s.pod.probes",
-        "func": "pods_phase_label_selector",
-        "arguments": {
-          "label_selector": "app=frontend",
-          "phase": "Running",
-          "ns": "${namespace}"
-        }
+        "func": "count_min_pods",
+        "arguments": { "label_selector": "app=frontend", "min_count": "${min_pods}", "ns": "${namespace}" }
       },
       "tolerance": true
     }

@@ -18,4 +18,19 @@ const createError = (status, message) => {
 const asyncHandler = (fn) => (req, res, next) =>
   Promise.resolve(fn(req, res, next)).catch(next);
 
-module.exports = { createError, asyncHandler };
+// Errors ioredis raises when Redis is unreachable or too slow. These are a
+// dependency outage, not a bug in this service, so they map to 503.
+const REDIS_UNAVAILABLE_NAMES = new Set(['MaxRetriesPerRequestError']);
+const REDIS_UNAVAILABLE_MESSAGES = [
+  'Connection is closed',
+  'Command timed out',
+  "Stream isn't writeable",
+];
+const REDIS_UNAVAILABLE_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENOTFOUND']);
+
+const isRedisUnavailable = (err) =>
+  REDIS_UNAVAILABLE_NAMES.has(err.name) ||
+  REDIS_UNAVAILABLE_CODES.has(err.code) ||
+  REDIS_UNAVAILABLE_MESSAGES.some((m) => typeof err.message === 'string' && err.message.includes(m));
+
+module.exports = { createError, asyncHandler, isRedisUnavailable };

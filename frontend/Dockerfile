@@ -1,8 +1,10 @@
-# ── Stage 1: install deps ─────────────────────────────────────────────────────
+# syntax=docker/dockerfile:1
+
+# ── Stage 1: production deps only ─────────────────────────────────────────────
 FROM node:20-alpine AS deps
 WORKDIR /app
 COPY package*.json ./
-RUN npm ci --only=production && npm cache clean --force
+RUN npm ci --omit=dev && npm cache clean --force
 
 # ── Stage 2: development (hot-reload via nodemon) ─────────────────────────────
 FROM node:20-alpine AS development
@@ -13,39 +15,35 @@ COPY . .
 EXPOSE 3000
 CMD ["npm", "run", "dev"]
 
-# ── Stage 3: test (runs jest inside container) ────────────────────────────────
-FROM node:20-alpine AS test
-WORKDIR /app
-COPY package*.json ./
-RUN npm ci && npm cache clean --force
-COPY . .
-CMD ["npm", "test"]
+# ── Stage 3: test (lint + jest; needs a Docker socket for testcontainers) ─────
+FROM development AS test
+CMD ["sh", "-c", "npm run lint && npm test"]
 
 # ── Stage 4: production ───────────────────────────────────────────────────────
 FROM node:20-alpine AS production
+
+ARG VCS_REF=unknown
+ARG BUILD_DATE=unknown
+
+# tini: proper PID 1 (signal forwarding + zombie reaping)
+RUN apk add --no-cache tini
+
 WORKDIR /app
+ENV NODE_ENV=production
 
-# Security: run as non-root
-RUN addgroup -S appgroup && adduser -S appuser -G appgroup
+# Runs as the image's built-in non-root `node` user (uid/gid 1000).
+# k8s/base/deployment.yaml pins runAsUser/runAsGroup to the same id.
+COPY --from=deps --chown=node:node /app/node_modules ./node_modules
+COPY --chown=node:node package.json server.js ./
+COPY --chown=node:node src ./src
 
-# Copy only production node_modules from deps stage
-COPY --from=deps /app/node_modules ./node_modules
-
-# Copy application source
-COPY src       ./src
-COPY server.js ./
-
-# Ownership
-RUN chown -R appuser:appgroup /app
-USER appuser
-
+USER 1000:1000
 EXPOSE 3000
 
-# Tini for proper PID 1 signal handling
 ENTRYPOINT ["/sbin/tini", "--"]
 CMD ["node", "server.js"]
 
-# Metadata
 LABEL org.opencontainers.image.title="node-redis-frontend" \
-      org.opencontainers.image.version="1.0.0" \
-      org.opencontainers.image.description="Node.js + Redis microservice"
+      org.opencontainers.image.description="Node.js + Redis microservice" \
+      org.opencontainers.image.revision="${VCS_REF}" \
+      org.opencontainers.image.created="${BUILD_DATE}"

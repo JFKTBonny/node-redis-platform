@@ -1,48 +1,54 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
-bases:
+resources:
   - ../../base
 
 namespace: staging
 
+# CI pins this per deploy: kustomize edit set image myorg/frontend:<sha>
 images:
   - name: myorg/frontend
     newTag: latest
 
 patches:
-  # Single replica in staging to save cost
-  - patch: |-
+  # Smaller footprint: 1–3 replicas
+  - target: { kind: HorizontalPodAutoscaler, name: frontend-hpa }
+    patch: |-
       - op: replace
-        path: /spec/replicas
+        path: /spec/minReplicas
         value: 1
-    target:
-      kind: Deployment
-      name: frontend
-
-  # Lower resource limits
-  - patch: |-
       - op: replace
-        path: /spec/template/spec/containers/0/resources/limits/cpu
-        value: "200m"
+        path: /spec/maxReplicas
+        value: 3
+
+  - target: { kind: Deployment, name: frontend }
+    patch: |-
       - op: replace
         path: /spec/template/spec/containers/0/resources/limits/memory
-        value: "128Mi"
-    target:
-      kind: Deployment
-      name: frontend
+        value: "192Mi"
+      - op: replace
+        path: /spec/template/spec/containers/0/env/2/value
+        value: "debug"
 
-  - patch: |-
+  - target: { kind: StatefulSet, name: redis }
+    patch: |-
+      - op: replace
+        path: /spec/volumeClaimTemplates/0/spec/resources/requests/storage
+        value: 1Gi
+
+  # Host AND TLS host must match, or cert-manager issues a cert for the wrong name
+  - target: { kind: Ingress, name: frontend-ingress }
+    patch: |-
       - op: replace
         path: /spec/rules/0/host
         value: staging.example.com
-    target:
-      kind: Ingress
-      name: frontend-ingress
-
-secretGenerator:
-  - name: redis-secret
-    envs:
-      - secrets.env
-    options:
-      disableNameSuffixHash: true
+      - op: replace
+        path: /spec/tls/0/hosts/0
+        value: staging.example.com
+      - op: replace
+        path: /spec/tls/0/secretName
+        value: frontend-tls-staging
+      - op: replace
+        path: /metadata/annotations/cert-manager.io~1cluster-issuer
+        value: letsencrypt-staging

@@ -1,0 +1,15 @@
+# Kubernetes logging stack: ECK Elasticsearch + Kibana, Fluent Bit DaemonSet.
+# Requires the ECK operator first — see elasticsearch-operator.yaml.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - elasticsearch-operator.yaml
+  - fluent-bit-daemonset.yaml
+
+configMapGenerator:
+  - name: fluent-bit-config
+    namespace: elastic-system
+    files:
+      - fluent-bit.conf
+      - parsers.conf

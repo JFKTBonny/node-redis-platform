@@ -1,0 +1,67 @@
+# Identity + permissions for CI runners (Jenkins agents / Drone steps) that
+# deploy with `kubectl apply -k k8s/overlays/<env>`.
+#
+# NOT part of the kustomize build: a pipeline can't grant itself permissions.
+# A cluster admin applies this once per target namespace:
+#
+#   kubectl apply -n staging    -f k8s/rbac/ci-runner.yaml
+#   kubectl apply -n production -f k8s/rbac/ci-runner.yaml
+#
+# Scope = exactly the kinds the overlays contain. No Secrets access: the
+# redis-secret is created out-of-band, never by CI.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-runner-sa
+  labels:
+    app: ci-runner
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-runner-role
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get", "list", "watch"]          # kubectl rollout status
+  - apiGroups: [""]
+    resources: ["services", "configmaps", "serviceaccounts"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "events"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses", "networkpolicies"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: ["policy"]
+    resources: ["poddisruptionbudgets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-runner-rolebinding
+subjects:
+  - kind: ServiceAccount
+    name: ci-runner-sa
+roleRef:
+  kind: Role
+  name: ci-runner-role
+  apiGroup: rbac.authorization.k8s.io
+---
+# Long-lived API token for ci-runner-sa, used to build the CI kubeconfig
+# (scripts/make-ci-kubeconfig.sh). Since Kubernetes 1.24 service accounts no
+# longer get one automatically. Rotate by deleting this Secret and re-applying.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ci-runner-token
+  annotations:
+    kubernetes.io/service-account.name: ci-runner-sa
+type: kubernetes.io/service-account-token

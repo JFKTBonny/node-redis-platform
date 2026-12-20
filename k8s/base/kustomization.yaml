@@ -7,8 +7,25 @@ resources:
   - ingress.yaml
   - redis-statefulset.yaml
   - hpa.yaml
-  - ../rbac/serviceaccount.yaml
+  - pdb.yaml
+  - networkpolicy.yaml
+  - serviceaccount.yaml
 
-commonLabels:
-  managed-by: kustomize
-  project: node-redis-platform
+# redis.conf + init.sh are the same files docker-compose uses (redis/ symlinks
+# here). The name gets a content hash, so editing either rolls the Redis pod.
+configMapGenerator:
+  - name: redis-config
+    files:
+      - redis/redis.conf
+      - redis/init.sh
+
+# Metadata labels only: adding them to selectors would make selectors differ
+# from already-deployed objects (selectors are immutable).
+labels:
+  - pairs:
+      app.kubernetes.io/managed-by: kustomize
+      app.kubernetes.io/part-of: node-redis-platform
+    includeSelectors: false
+
+# The redis-secret Secret is NOT generated here — create it once per namespace
+# from your secret manager (see README "Secrets").

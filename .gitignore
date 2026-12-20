@@ -23,13 +23,13 @@ coverage/
 # ── Chaos engineering artifacts ───────────────────────────────────────────────
 chaos/reports/
 chaos/journal.json
+journal.json
 chaos/*.log
 chaostoolkit.log
 
 # ── Kubernetes generated files ────────────────────────────────────────────────
 kubeconfig
 *.kubeconfig
-/tmp/kubeconfig
 
 # ── IDE & OS ──────────────────────────────────────────────────────────────────
 .DS_Store
@@ -38,9 +38,6 @@ Thumbs.db
 .vscode/
 *.swp
 *.swo
-
-# ── Docker ────────────────────────────────────────────────────────────────────
-.dockerignore
 
 # ── Logs ──────────────────────────────────────────────────────────────────────
 *.log

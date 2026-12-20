@@ -4,9 +4,10 @@ metadata:
   name: frontend
   labels:
     app: frontend
-    version: "1.0"
 spec:
-  replicas: 2
+  # No `replicas:` — the HPA (hpa.yaml) owns the replica count. Setting it here
+  # would reset the deployment to that number on every `kubectl apply`.
+  revisionHistoryLimit: 5
   selector:
     matchLabels:
       app: frontend
@@ -25,19 +26,27 @@ spec:
         prometheus.io/path:   "/metrics"
     spec:
       serviceAccountName: frontend-sa
+      automountServiceAccountToken: false   # the app never calls the k8s API
       terminationGracePeriodSeconds: 30
-      # Spread pods across nodes for HA
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000                     # `node` user baked into the image
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      # Spread pods across nodes for HA; still schedules on a single node
+      # (ScheduleAnyway) instead of leaving surge pods Pending.
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
-          whenUnsatisfiable: DoNotSchedule
+          whenUnsatisfiable: ScheduleAnyway
           labelSelector:
             matchLabels:
               app: frontend
       containers:
         - name: frontend
-          image: myorg/frontend:latest
-          imagePullPolicy: Always
+          image: myorg/frontend:latest    # overlays pin this to a commit SHA
+          imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 3000
               name: http
@@ -46,6 +55,8 @@ spec:
               value: "production"
             - name: PORT
               value: "3000"
+            - name: LOG_LEVEL
+              value: "info"
             - name: REDIS_URL
               valueFrom:
                 secretKeyRef:
@@ -56,27 +67,33 @@ spec:
               cpu: "100m"
               memory: "128Mi"
             limits:
-              cpu: "500m"
-              memory: "256Mi"
+              memory: "256Mi"             # no CPU limit: avoids CFS throttling
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 2
+            failureThreshold: 15
           livenessProbe:
             httpGet:
               path: /health
-              port: 3000
-            initialDelaySeconds: 10
+              port: http
             periodSeconds: 10
             failureThreshold: 3
           readinessProbe:
             httpGet:
               path: /ready
-              port: 3000
-            initialDelaySeconds: 5
+              port: http
             periodSeconds: 5
             failureThreshold: 2
-          # Prevent privilege escalation
+          lifecycle:
+            # Give endpoints/ingress time to drop this pod before SIGTERM
+            # makes the server stop accepting connections.
+            preStop:
+              exec:
+                command: ["sleep", "5"]
           securityContext:
             allowPrivilegeEscalation: false
-            runAsNonRoot: true
-            runAsUser: 1001
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]

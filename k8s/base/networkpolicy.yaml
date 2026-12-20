@@ -1,0 +1,24 @@
+# Only the frontend may talk to Redis. The exporter's metrics port is open to
+# any namespace so a cluster Prometheus (e.g. in `monitoring`) can scrape it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redis-allow-frontend
+spec:
+  podSelector:
+    matchLabels:
+      app: redis
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: frontend
+      ports:
+        - port: 6379
+          protocol: TCP
+    - from:
+        - namespaceSelector: {}
+      ports:
+        - port: 9121
+          protocol: TCP

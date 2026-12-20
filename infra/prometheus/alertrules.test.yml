@@ -1,0 +1,77 @@
+# Unit tests for alertrules.yml — run with:
+#   promtool test rules infra/prometheus/alertrules.test.yml
+rule_files:
+  - alertrules.yml
+
+evaluation_interval: 1m
+
+tests:
+
+  # 2% errors (2 of 100 req/min) must NOT fire HighErrorRate.
+  # The old per-series expression returned 1.0 here and fired.
+  - interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="frontend",route="/api/items",status="200"}'
+        values: '0+98x10'
+      - series: 'http_requests_total{job="frontend",route="/api/items",status="500"}'
+        values: '0+2x10'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: HighErrorRate
+        exp_alerts: []
+
+  # 10% errors must fire.
+  - interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="frontend",route="/api/items",status="200"}'
+        values: '0+90x10'
+      - series: 'http_requests_total{job="frontend",route="/api/items",status="503"}'
+        values: '0+10x10'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: HighErrorRate
+        exp_alerts:
+          - exp_labels: { job: frontend, severity: critical }
+            exp_annotations:
+              summary: "High error rate on frontend"
+              description: "5xx rate is 10% over the last 2 minutes."
+
+  # Probe traffic alone counts as no traffic.
+  - interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="frontend",route="/health",status="200"}'
+        values: '0+6x15'
+      - series: 'http_requests_total{job="frontend",route="/api/items",status="200"}'
+        values: '5x15'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: NoTraffic
+        exp_alerts:
+          - exp_labels: { job: frontend, severity: warning }
+            exp_annotations:
+              summary: "No traffic reaching frontend"
+
+  # maxmemory unset (0) must not fire RedisHighMemory.
+  - interval: 1m
+    input_series:
+      - series: 'redis_memory_used_bytes{job="redis"}'
+        values: '1000000x10'
+      - series: 'redis_memory_max_bytes{job="redis"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: RedisHighMemory
+        exp_alerts: []
+
+  # 1 restart per minute (15 in 15 min) fires PodCrashLooping.
+  - interval: 1m
+    input_series:
+      - series: 'kube_pod_container_status_restarts_total{namespace="production",pod="frontend-abc"}'
+        values: '0+1x25'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: PodCrashLooping
+        exp_alerts:
+          - exp_labels: { namespace: production, pod: frontend-abc, severity: critical }
+            exp_annotations:
+              summary: "Pod production/frontend-abc is crash-looping"

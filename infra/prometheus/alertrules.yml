@@ -3,45 +3,60 @@ groups:
   - name: frontend
     rules:
 
-      # High 5xx error rate
+      # Prometheus can't scrape the app at all
+      - alert: FrontendDown
+        expr: up{job="frontend"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "frontend target {{ $labels.instance }} is down"
+          description: "Prometheus has failed to scrape {{ $labels.instance }} for 1 minute."
+
+      # High 5xx error rate. Both sides are summed per job: dividing the raw
+      # per-status series would match each 5xx series only against itself and
+      # always yield 1.
       - alert: HighErrorRate
         expr: |
-          rate(http_requests_total{status=~"5.."}[2m])
+          sum by (job) (rate(http_requests_total{status=~"5.."}[2m]))
           /
-          rate(http_requests_total[2m]) > 0.05
+          sum by (job) (rate(http_requests_total[2m]))
+          > 0.05
         for: 2m
         labels:
           severity: critical
         annotations:
-          summary: "High error rate on {{ $labels.service }}"
-          description: "5xx rate is {{ printf \"%.1f\" $value | humanizePercentage }} over the last 2 minutes."
+          summary: "High error rate on {{ $labels.job }}"
+          description: "5xx rate is {{ $value | humanizePercentage }} over the last 2 minutes."
 
-      # Slow response times (p95 > 1 s)
+      # Slow response times (p95 > 1 s), aggregated across instances and routes
       - alert: SlowResponseTime
         expr: |
           histogram_quantile(0.95,
-            rate(http_request_duration_seconds_bucket[5m])
+            sum by (job, le) (rate(http_request_duration_seconds_bucket[5m]))
           ) > 1
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "p95 latency above 1s on {{ $labels.service }}"
+          summary: "p95 latency above 1s on {{ $labels.job }}"
           description: "p95 response time is {{ $value | humanizeDuration }}."
 
-      # No traffic (possible outage or deploy gone wrong)
+      # No real traffic (possible outage or a deploy gone wrong). Probe and
+      # scrape endpoints are excluded: kubelet/Prometheus hit them constantly.
       - alert: NoTraffic
-        expr: rate(http_requests_total[5m]) == 0
+        expr: |
+          sum by (job) (rate(http_requests_total{route!~"/health|/ready|/metrics"}[5m])) == 0
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "No traffic reaching {{ $labels.service }}"
+          summary: "No traffic reaching {{ $labels.job }}"
 
   - name: redis
     rules:
 
-      # Redis unreachable
+      # Redis unreachable (exporter is up but can't talk to Redis)
       - alert: RedisDown
         expr: redis_up == 0
         for: 1m
@@ -51,10 +66,20 @@ groups:
           summary: "Redis is down"
           description: "Redis exporter reports the instance is unreachable."
 
-      # High memory usage
+      # Exporter itself not scrapeable — Redis health is unknown
+      - alert: RedisExporterDown
+        expr: up{job="redis"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "redis_exporter {{ $labels.instance }} is not being scraped"
+
+      # High memory usage (only meaningful when maxmemory is set)
       - alert: RedisHighMemory
         expr: |
           redis_memory_used_bytes / redis_memory_max_bytes > 0.85
+          and redis_memory_max_bytes > 0
         for: 5m
         labels:
           severity: warning
@@ -62,7 +87,7 @@ groups:
           summary: "Redis memory above 85%"
           description: "Redis is using {{ $value | humanizePercentage }} of its max memory."
 
-      # Many rejected connections
+      # Unusually many client connections
       - alert: RedisTooManyConnections
         expr: redis_connected_clients > 100
         for: 5m
@@ -71,18 +96,19 @@ groups:
         annotations:
           summary: "Redis has too many connections ({{ $value }})"
 
+  # Requires kube-state-metrics (e.g. from kube-prometheus-stack)
   - name: kubernetes
     rules:
 
-      # Pod crash-looping
+      # Pod crash-looping: more than 3 restarts in 15 minutes
       - alert: PodCrashLooping
         expr: |
-          rate(kube_pod_container_status_restarts_total[15m]) > 0.1
+          increase(kube_pod_container_status_restarts_total[15m]) > 3
         for: 5m
         labels:
           severity: critical
         annotations:
-          summary: "Pod {{ $labels.pod }} is crash-looping"
+          summary: "Pod {{ $labels.namespace }}/{{ $labels.pod }} is crash-looping"
 
       # HPA at max replicas (capacity risk)
       - alert: HPAAtMaxReplicas
@@ -94,4 +120,4 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "HPA {{ $labels.horizontalpodautoscaler }} is at max replicas"
+          summary: "HPA {{ $labels.namespace }}/{{ $labels.horizontalpodautoscaler }} is at max replicas"

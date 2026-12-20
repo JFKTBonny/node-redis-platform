@@ -1,25 +1,29 @@
 'use strict';
 
-const morgan = require('morgan');
+const { randomUUID } = require('crypto');
+const pinoHttp = require('pino-http');
+const logger = require('../lib/logger');
 
-// Output structured JSON logs so Fluent Bit can parse without extra rules
-morgan.token('body',     (req) => JSON.stringify(req.body));
-morgan.token('reqId',    (req) => req.headers['x-request-id'] || '-');
-
-const format = JSON.stringify({
-  timestamp  : ':date[iso]',
-  requestId  : ':reqId',
-  method     : ':method',
-  url        : ':url',
-  status     : ':status',
-  duration_ms: ':response-time',
-  bytes      : ':res[content-length]',
-  userAgent  : ':user-agent',
-});
-
-module.exports = morgan(format, {
-  skip: (req) => req.path === '/health' || req.path === '/metrics',
-  stream: {
-    write: (msg) => process.stdout.write(msg.trim() + '\n'),
+// Structured access log: one JSON line per request, correlated by request id.
+// The id is taken from an incoming `x-request-id` (e.g. set by ingress-nginx)
+// or generated, and echoed back in the response header.
+module.exports = pinoHttp({
+  logger,
+  genReqId: (req, res) => {
+    const id = req.headers['x-request-id'] || randomUUID();
+    res.setHeader('x-request-id', id);
+    return id;
+  },
+  autoLogging: {
+    ignore: (req) => req.url === '/health' || req.url === '/metrics',
+  },
+  customLogLevel: (_req, res, err) => {
+    if (err || res.statusCode >= 500) { return 'error'; }
+    if (res.statusCode >= 400) { return 'warn'; }
+    return 'info';
+  },
+  serializers: {
+    req: (req) => ({ id: req.id, method: req.method, url: req.url, userAgent: req.headers['user-agent'] }),
+    res: (res) => ({ statusCode: res.statusCode }),
   },
 });

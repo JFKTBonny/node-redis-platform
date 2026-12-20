@@ -1,0 +1,12 @@
+# Voluntary disruptions (node drains, cluster upgrades) may take down at most
+# one frontend pod at a time. maxUnavailable (not minAvailable) so a
+# single-replica staging still drains instead of blocking forever.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: frontend-pdb
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: frontend

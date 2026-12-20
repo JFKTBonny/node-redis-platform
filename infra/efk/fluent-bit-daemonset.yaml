@@ -1,0 +1,90 @@
+# Fluent Bit log shipper — one pod per node, ships frontend/redis logs to the
+# ECK-managed Elasticsearch. Runs in elastic-system so it can mount the
+# Secrets ECK creates there (elastic user password + HTTP CA certificate).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: fluent-bit
+  namespace: elastic-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: fluent-bit-read
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "namespaces"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: fluent-bit-read
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: fluent-bit-read
+subjects:
+  - kind: ServiceAccount
+    name: fluent-bit
+    namespace: elastic-system
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: fluent-bit
+  namespace: elastic-system
+  labels:
+    app: fluent-bit
+spec:
+  selector:
+    matchLabels:
+      app: fluent-bit
+  template:
+    metadata:
+      labels:
+        app: fluent-bit
+    spec:
+      serviceAccountName: fluent-bit
+      tolerations:
+        - operator: Exists          # collect from every node, including tainted ones
+      containers:
+        - name: fluent-bit
+          image: fluent/fluent-bit:3.1.9
+          env:
+            - name: ES_HOST
+              value: elasticsearch-es-http.elastic-system.svc
+            - name: ES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: elasticsearch-es-elastic-user   # created by ECK
+                  key: elastic
+          ports:
+            - containerPort: 2020
+              name: http
+          livenessProbe:
+            httpGet: { path: /api/v1/health, port: http }
+            periodSeconds: 30
+          resources:
+            requests: { cpu: "50m", memory: "64Mi" }
+            limits:   { memory: "128Mi" }
+          volumeMounts:
+            - { name: config,     mountPath: /fluent-bit/etc/ }
+            - { name: varlog,     mountPath: /var/log, readOnly: true }
+            - { name: dockerlogs, mountPath: /var/lib/docker/containers, readOnly: true }
+            - { name: state,      mountPath: /var/fluent-bit/state }
+            - { name: es-certs,   mountPath: /es-certs, readOnly: true }
+      volumes:
+        - name: config
+          configMap:
+            name: fluent-bit-config
+        - name: varlog
+          hostPath: { path: /var/log }
+        # /var/log/containers symlinks point here on Docker-runtime nodes
+        - name: dockerlogs
+          hostPath: { path: /var/lib/docker/containers }
+        - name: state
+          hostPath: { path: /var/fluent-bit/state, type: DirectoryOrCreate }
+        - name: es-certs
+          secret:
+            secretName: elasticsearch-es-http-certs-public   # created by ECK
